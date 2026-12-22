@@ -1,6 +1,6 @@
 # Blessed Masai
 
-> Blessed Masai — Nairobi AI-native product builder and business analyst who turns business needs into working CRMs, HR systems, AI agents, dashboards and websites.
+> Blessed Masai — Nairobi business analyst and AI-native product builder: custom CRMs, HR systems, AI agents, dashboards and SEO-ready websites.
 
 ## Main
 - [Blessed Masai — AI-Native Product Builder](https://blessed-masai-portfolio.vercel.app/)

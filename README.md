@@ -31,7 +31,7 @@ Requires Python 3.10+.
 ```bash
 python smt.py inventory https://example.com -o inventory.csv
 ```
-Reads `/sitemap.xml` (and any sitemaps listed in `robots.txt`, including sitemap indexes). If there is no sitemap it crawls internal links instead. Add `--crawl` to always crawl, which is useful for finding pages that are missing from the sitemap.
+Reads `/sitemap.xml` and any sitemaps listed in `robots.txt`, including sitemap indexes and gzipped `.xml.gz` sitemaps. If there is no sitemap it crawls internal links instead. Add `--crawl` to always crawl, which is useful for finding pages that are missing from the sitemap.
 
 **Output columns:** `url, source, status, redirects_to, path_depth`
 
@@ -46,9 +46,13 @@ https://old-site.com/services/,https://new-site.com/services
 python smt.py redirects redirect-map.csv -o redirect-report.csv
 ```
 Each row is marked **PASS**, **WARN** or **FAIL**:
-- **FAIL**: lands on the wrong page, ends on a 404/500, or has no redirect at all
-- **WARN**: reaches the right page but through a chain of hops, or uses a temporary (302/307) instead of a permanent (301/308) redirect
+- **FAIL**: lands on the wrong page, ends on a 404/500, has no redirect at all, loops (A → B → A) or runs past 10 hops
+- **WARN**: reaches the right page but through a chain of hops, uses a temporary redirect (302/303/307) anywhere in the chain instead of a permanent one (301/308), or the map's target itself redirects again (update the map)
 - **PASS**: one permanent redirect straight to the right page that returns 200
+
+**Removed pages:** leave `new_url` blank (or write `410` or `404`) for pages that are deliberately retired. They PASS when they return 410, WARN on 404, and FAIL if they still redirect.
+
+URLs are compared the way search engines treat them: case-insensitive host, default ports ignored, `/café` matches `/caf%C3%A9`, and a trailing slash difference isn't a failure. The map can use commas or semicolons, which is how Excel saves CSVs in many locales.
 
 ### 3. Audit on-page SEO
 ```bash
@@ -56,7 +60,9 @@ python smt.py audit inventory.csv -o audit.csv
 # or straight from a site:
 python smt.py audit https://example.com -o audit.csv
 ```
-Flags: missing or long titles (over 60 characters), missing or long meta descriptions (over 160), missing or multiple H1s, missing or mismatched canonicals, `noindex`, missing `html lang`, missing or invalid structured data, and duplicate titles and descriptions across the site.
+Flags: missing or long titles (over 60 characters), missing or long meta descriptions (over 160), missing or multiple H1s, missing, empty, multiple or mismatched canonicals, `noindex` (from the meta robots/googlebot tag **or** the `X-Robots-Tag` header), missing `html lang`, and missing or invalid structured data (JSON-LD including `@graph`, Microdata and RDFa). It also flags duplicate titles and descriptions, counted only among live, indexable pages that canonicalise to themselves.
+
+Old URLs that redirect, and pages returning 4xx/5xx, are reported as such rather than graded as if they were normal pages.
 
 ### 4. Generate llms.txt
 ```bash
@@ -82,9 +88,17 @@ The [`examples/`](examples) folder contains a real run against my portfolio site
 - `redirect-map.csv` and `redirect-report.csv`: a redirect test including a deliberate failure (an old URL with no redirect)
 - `llms-generated.txt`: the generated llms.txt
 
+## Tests
+
+The test suite runs every command against a local fake website covering each edge case: redirect loops, chains with a 302 in the middle, Unicode URLs, gzipped sitemaps, the `X-Robots-Tag` header, wrong character sets, removed pages, and more. No internet connection is needed.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Notes
 
-- Requests are made one at a time with a short pause, so the toolkit is gentle on servers.
+- Requests are made one at a time with a short pause, and the toolkit backs off on `429`/`503` (honouring `Retry-After`), so it is gentle on servers and won't mistake throttling for broken redirects.
 - It identifies itself with the user agent `SiteMigrationToolkit/1.0`.
 - JavaScript-rendered content is not executed. Pages whose titles or links are added only by JavaScript will be reported as the server sends them, which is also how many crawlers see them first.
 
