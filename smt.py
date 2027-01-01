@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import io
 import json
 import os
 import re
@@ -76,6 +77,16 @@ def norm(url: str) -> str:
     return p._replace(scheme=scheme, netloc=netloc, path=path, fragment="").geturl()
 
 
+def join(base: str, href: str) -> str:
+    """urljoin that returns "" for malformed addresses (e.g. http://[bad) instead of raising."""
+    try:
+        url = urljoin(base, href)
+        urlparse(url)
+        return url
+    except ValueError:
+        return ""
+
+
 def strip_tracking(url: str) -> str:
     p = urlparse(url)
     if not p.query:
@@ -105,7 +116,7 @@ fetch.last_error = ""
 def location(r: requests.Response) -> str:
     """Redirect target, with requests' latin-1 -> UTF-8 repair for non-ASCII Location headers."""
     loc = session.get_redirect_target(r)
-    return urljoin(r.url, loc) if loc else ""
+    return join(r.url, loc) if loc else ""
 
 
 def is_html(r: requests.Response | None) -> bool:
@@ -130,6 +141,19 @@ def ensure_writable(path: str) -> None:
         open(path, "a", encoding="utf-8").close()
     except OSError as e:
         sys.exit(f"Can't write {path}: {e.strerror}. Close it if it's open in Excel, or choose another -o name.")
+
+
+def read_text(path: str) -> str:
+    """Read a CSV saved as UTF-8, or as Windows-1252 (older Excel "CSV" exports)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        sys.exit(f"Can't read {path}: {e.strerror}.")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
 
 
 def write_csv(rows: list[dict], path: str) -> None:
@@ -182,7 +206,7 @@ def sitemap_urls(start: str) -> list[str]:
         kind = root.tag.rsplit("}", 1)[-1]
         # only direct <url>/<sitemap> children's <loc> - skips image:loc / video:loc
         locs = [e.text.strip() for child in root for e in child
-                if e.tag.rsplit("}", 1)[-1] == "loc" and e.text and e.text.strip()]
+                if e.tag.rsplit("}", 1)[-1] == "loc" and e.text and join(sm, e.text.strip())]
         if kind == "sitemapindex":
             queue.extend(urljoin(sm, u) for u in locs)
         else:
@@ -210,16 +234,18 @@ def crawl(start: str, limit: int) -> list[str]:
             continue
         soup = soup_of(r)
         b = soup.find("base", href=True)
-        base = urljoin(r.url, b["href"]) if b else r.url
+        base = (join(r.url, b["href"]) if b else "") or r.url
         for a in soup.select("a[href]"):
             href = a["href"].strip()
             if href.lower().startswith(("mailto:", "tel:", "javascript:", "data:", "#")):
                 continue
-            link = strip_tracking(urldefrag(urljoin(base, href))[0])
+            link = strip_tracking(urldefrag(join(base, href))[0])
             if urlparse(link).scheme in ("http", "https") and host(link) in hosts and norm(link) not in seen:
                 seen.add(norm(link))
                 queue.append(link)
         time.sleep(PAUSE)
+    if queue:
+        print(f"Note: crawl stopped at {limit} URLs with more links left (raise --limit to check more).")
     return out
 
 
@@ -345,7 +371,7 @@ def check_redirect(old: str, expected: str, max_hops: int = 10) -> RedirectResul
 
 
 def read_map(path: str) -> list[tuple[str, str]]:
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with io.StringIO(read_text(path), newline="") as f:
         header = f.readline()
         f.seek(0)
         delim = max(",;\t", key=header.count)      # Excel in many locales saves ';' CSVs
@@ -395,7 +421,7 @@ def jsonld_types(soup: BeautifulSoup) -> tuple[list[str], bool]:
             invalid = True
     # Microdata / RDFa count as structured data too
     for e in soup.find_all(attrs={"itemtype": True}):
-        types.append(e["itemtype"].split()[0].rstrip("/").rsplit("/", 1)[-1])
+        types.extend(t.rstrip("/").rsplit("/", 1)[-1] for t in e["itemtype"].split()[:1])
     for e in soup.find_all(attrs={"typeof": True}):
         types.extend(e["typeof"].split())
     return [str(t) for t in dict.fromkeys(types)], invalid
@@ -423,10 +449,10 @@ def audit_page(url: str) -> dict:
     h1s = [clean(h.get_text(" ")) for h in s.find_all("h1")]
 
     b = s.find("base", href=True)
-    base = urljoin(r.url, b["href"]) if b else r.url
+    base = (join(r.url, b["href"]) if b else "") or r.url
     canons = s.find_all("link", rel=lambda v: bool(v) and "canonical" in [x.lower() for x in (v if isinstance(v, list) else v.split())])
     hrefs = list(dict.fromkeys((c.get("href") or "").strip() for c in canons))
-    canonical = urljoin(base, hrefs[0]) if hrefs and hrefs[0] else ""
+    canonical = join(base, hrefs[0]) if hrefs and hrefs[0] else ""
 
     directives = ",".join([m.get("content") or "" for m in meta_named(s, "robots", "googlebot")]
                           + [r.headers.get("X-Robots-Tag", "")]).lower()
@@ -469,9 +495,15 @@ def audit_page(url: str) -> dict:
 def cmd_audit(a: argparse.Namespace) -> None:
     ensure_writable(a.output)
     if a.source.lower().endswith(".csv"):
-        with open(a.source, newline="", encoding="utf-8-sig") as f:
-            urls = [row["url"].strip() for row in csv.DictReader(f) if (row.get("url") or "").strip()]
-        urls = list({norm(u): u for u in urls}.values())[: a.limit]
+        with io.StringIO(read_text(a.source), newline="") as f:
+            reader = csv.DictReader(f)
+            if "url" not in (reader.fieldnames or []):
+                sys.exit(f"{a.source} needs a header row with a url column.")
+            urls = [row["url"].strip() for row in reader if (row.get("url") or "").strip()]
+        urls = list({norm(u): u for u in urls}.values())
+        if len(urls) > a.limit:
+            print(f"Note: {len(urls)} URLs in {a.source}; checking the first {a.limit} (raise --limit to check more).")
+            urls = urls[: a.limit]
     else:
         urls, _ = discover(with_scheme(a.source), a.limit)
     print(f"Auditing {len(urls)} pages...")
